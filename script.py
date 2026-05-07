@@ -1,5 +1,5 @@
 """
-State registration dashboard (TX, CA, both, or uploaded workbook).
+State registration dashboard (uploaded workbook only, or compare 2 uploaded states).
 Open in PyCharm and run: streamlit run app.py
 """
 
@@ -12,17 +12,6 @@ from pathlib import Path
 import pandas as pd
 import plotly.express as px
 import streamlit as st
-
-STATE_CONFIG = {
-    "Texas": {
-        "default_xlsx": Path.home() / "OneDrive" / "Desktop" / "TX Data 2023-2026.xlsx",
-        "sheet_detail": "TX 2023-2026",
-    },
-    "California": {
-        "default_xlsx": Path.home() / "OneDrive" / "Desktop" / "CA Data 2023-2026.xlsx",
-        "sheet_detail": "CA 2023-2026",
-    },
-}
 
 REQUIRED_COLUMNS = [
     "Registration Date",
@@ -63,8 +52,13 @@ def list_sheet_names(xlsx_path: str) -> list[str]:
 
 
 def registration_year(s: pd.Series) -> pd.Series:
-    """Registration Date is stored as Excel serial floats in these workbooks."""
-    return pd.to_datetime(s, unit="D", origin="1899-12-30", errors="coerce").dt.year
+    """Compute registration year from Excel serial dates OR date strings."""
+    s_num = pd.to_numeric(s, errors="coerce")
+    if s_num.notna().mean() >= 0.5:
+        dt = pd.to_datetime(s_num, unit="D", origin="1899-12-30", errors="coerce")
+    else:
+        dt = pd.to_datetime(s, errors="coerce")
+    return dt.dt.year
 
 
 def age_group(age: pd.Series) -> pd.Series:
@@ -84,10 +78,19 @@ def preprocess(df: pd.DataFrame) -> pd.DataFrame:
     out["RegYear"] = registration_year(out["Registration Date"])
     out["AgeGroup"] = age_group(out["Age"])
 
-    z = pd.to_numeric(out["Zip"], errors="coerce")
-    out["ZipClean"] = z.map(
-        lambda x: f"{int(round(float(x))):05d}"[-5:] if pd.notna(x) and float(x) > 0 else pd.NA
-    )
+    raw_zip = out["Zip"]
+    z_num = pd.to_numeric(raw_zip, errors="coerce")
+
+    zip_clean = pd.Series(pd.NA, index=out.index, dtype="object")
+    mask_num = z_num.notna() & (z_num > 0)
+    zip_clean.loc[mask_num] = z_num.loc[mask_num].apply(lambda x: f"{int(round(float(x))):05d}"[-5:])
+
+    # Fallback for strings like "78701-1234" or "STATE 78701"
+    digits = raw_zip.astype(str).str.replace(r"\D+", "", regex=True)
+    mask_str = zip_clean.isna() & digits.notna() & digits.str.len().between(1, 5)
+    zip_clean.loc[mask_str] = digits.loc[mask_str].str.zfill(5)
+
+    out["ZipClean"] = zip_clean
 
     out["Retention"] = pd.to_numeric(out["Retention"], errors="coerce")
     out["Acct Number"] = out["Acct Number"].astype(str)
@@ -115,11 +118,33 @@ def choose_load_path(path_in: str, uploaded, key_prefix: str) -> str | None:
     return None
 
 
-def choose_default_sheet(sheet_names: list[str]) -> str:
-    preferred = [s for s in sheet_names if "202" in s and any(x in s.lower() for x in ["tx", "ca", "data"])]
-    if preferred:
-        return preferred[0]
-    return sheet_names[0]
+@st.cache_data(show_spinner=False)
+def choose_best_detail_sheet(xlsx_path: str, sheet_names: list[str]) -> str:
+    """
+    Auto-pick the row-level registrations sheet by scoring header column matches.
+    """
+    if not sheet_names:
+        raise ValueError("No sheets found in workbook.")
+
+    best_sheet = sheet_names[0]
+    best_score = -1
+
+    # Score a reasonable number of sheets for performance
+    candidates = sheet_names[:80]
+    path = _load_workbook_path(Path(xlsx_path))
+
+    for s in candidates:
+        try:
+            head = pd.read_excel(path, sheet_name=s, nrows=0, engine="openpyxl")
+            cols = set(map(str, head.columns.tolist()))
+            score = sum(1 for c in REQUIRED_COLUMNS if c in cols)
+            if score > best_score:
+                best_score = score
+                best_sheet = s
+        except Exception:
+            continue
+
+    return best_sheet
 
 
 def apply_filters(df: pd.DataFrame, seasons, sports, genders, age_groups, cities, zips) -> pd.DataFrame:
@@ -295,68 +320,19 @@ def draw_dashboard(df: pd.DataFrame, title_suffix: str) -> None:
 def main() -> None:
     st.set_page_config(page_title="State Data Dashboard", layout="wide")
     st.title("State registration dashboard")
-    st.caption("TX + CA + uploaded state support · retention · zip/city · sport/age/gender")
+    st.caption("Upload any state workbook OR upload two and compare · retention · zip/city · sport/age/gender")
 
     with st.sidebar:
         mode = st.selectbox(
-            "Location",
-            ["Texas", "California", "Both (TX+CA)", "Uploaded (Any State)"],
+            "Mode",
+            ["Uploaded (Any State)", "Both (Compare 2 States)"],
             index=0,
         )
         st.header("Data source")
 
-    frames: list[pd.DataFrame] = []
-    label = mode
-
-    if mode in ("Texas", "California"):
-        cfg = STATE_CONFIG[mode]
-        default_xlsx = cfg["default_xlsx"]
-        default = str(default_xlsx) if default_xlsx.is_file() else ""
+    if mode == "Uploaded (Any State)":
         with st.sidebar:
-            path_in = st.text_input("Path to workbook", value=default, key=f"path_{mode}")
-            uploaded = st.file_uploader("Or upload workbook", type=["xlsx"], key=f"up_{mode}")
-        load_path = choose_load_path(path_in, uploaded, mode.lower())
-        if not load_path:
-            st.warning(f"Provide a file path or upload the {mode} workbook.")
-            st.stop()
-        raw = load_registrations(load_path, cfg["sheet_detail"])
-        df = preprocess(raw)
-        df["State"] = mode
-        frames.append(df)
-
-    elif mode == "Both (TX+CA)":
-        loaded_any = False
-        for state_name in ("Texas", "California"):
-            cfg = STATE_CONFIG[state_name]
-            default_xlsx = cfg["default_xlsx"]
-            default = str(default_xlsx) if default_xlsx.is_file() else ""
-            with st.sidebar:
-                st.markdown(f"**{state_name} source**")
-                path_in = st.text_input("Path", value=default, key=f"path_both_{state_name}")
-                uploaded = st.file_uploader(
-                    "Or upload workbook",
-                    type=["xlsx"],
-                    key=f"up_both_{state_name}",
-                )
-            load_path = choose_load_path(path_in, uploaded, f"both_{state_name.lower()}")
-            if not load_path:
-                continue
-            try:
-                raw = load_registrations(load_path, cfg["sheet_detail"])
-                df = preprocess(raw)
-                df["State"] = state_name
-                frames.append(df)
-                loaded_any = True
-            except Exception as exc:
-                st.warning(f"Skipping {state_name}: {exc}")
-
-        if not loaded_any:
-            st.warning("Upload at least one workbook (TX and/or CA), or provide valid paths.")
-            st.stop()
-
-    else:  # Uploaded (Any State)
-        with st.sidebar:
-            uploaded = st.file_uploader("Upload any state workbook", type=["xlsx"], key="up_any")
+            uploaded = st.file_uploader("Upload workbook", type=["xlsx"], key="up_any")
             path_in = st.text_input("Optional local path instead", value="", key="path_any")
 
         load_path = choose_load_path(path_in, uploaded, "any_state")
@@ -365,12 +341,13 @@ def main() -> None:
             st.stop()
 
         sheets = list_sheet_names(load_path)
-        default_sheet = choose_default_sheet(sheets)
+        best_sheet = choose_best_detail_sheet(load_path, sheets)
+
         with st.sidebar:
             selected_sheet = st.selectbox(
                 "Detail sheet",
                 sheets,
-                index=sheets.index(default_sheet),
+                index=sheets.index(best_sheet) if best_sheet in sheets else 0,
                 help="Pick the sheet that contains row-level registrations.",
             )
             custom_state = st.text_input("State label", value="Uploaded State")
@@ -378,11 +355,90 @@ def main() -> None:
         raw = load_registrations(load_path, selected_sheet)
         df = preprocess(raw)
         df["State"] = custom_state.strip() or "Uploaded State"
-        frames.append(df)
         label = f"{df['State'].iloc[0]} ({selected_sheet})"
+        draw_dashboard(df, label)
+        return
 
-    combined = pd.concat(frames, ignore_index=True)
-    draw_dashboard(combined, label)
+    # Both (Compare 2 States)
+    with st.sidebar:
+        st.subheader("State A")
+        up_a = st.file_uploader("Upload workbook (A)", type=["xlsx"], key="up_a")
+        path_a = st.text_input("Optional local path (A)", value="", key="path_a")
+        label_a = st.text_input("State label (A)", value="State A", key="label_a")
+
+        st.divider()
+
+        st.subheader("State B")
+        up_b = st.file_uploader("Upload workbook (B)", type=["xlsx"], key="up_b")
+        path_b = st.text_input("Optional local path (B)", value="", key="path_b")
+        label_b = st.text_input("State label (B)", value="State B", key="label_b")
+
+    load_a = choose_load_path(path_a, up_a, "state_a")
+    load_b = choose_load_path(path_b, up_b, "state_b")
+
+    if not load_a or not load_b:
+        st.info("Upload both workbooks (A and B) to begin comparing.")
+        st.stop()
+
+    sheets_a = list_sheet_names(load_a)
+    sheets_b = list_sheet_names(load_b)
+    best_a = choose_best_detail_sheet(load_a, sheets_a)
+    best_b = choose_best_detail_sheet(load_b, sheets_b)
+
+    with st.sidebar:
+        sheet_a = st.selectbox("Detail sheet (A)", sheets_a, index=sheets_a.index(best_a) if best_a in sheets_a else 0)
+        sheet_b = st.selectbox("Detail sheet (B)", sheets_b, index=sheets_b.index(best_b) if best_b in sheets_b else 0)
+
+    raw_a = load_registrations(load_a, sheet_a)
+    raw_b = load_registrations(load_b, sheet_b)
+    df_a = preprocess(raw_a)
+    df_b = preprocess(raw_b)
+
+    df_a["State"] = label_a.strip() or "State A"
+    df_b["State"] = label_b.strip() or "State B"
+
+    # Show comparison + each state dashboard (keeps your visuals basically the same)
+    tab_cmp, tab_a, tab_b = st.tabs(["Comparison", df_a["State"].iloc[0], df_b["State"].iloc[0]])
+
+    with tab_cmp:
+        st.subheader("Retention comparison (overlay)")
+        rate_a = retention_by_year(df_a).assign(State=df_a["State"].iloc[0])
+        rate_b = retention_by_year(df_b).assign(State=df_b["State"].iloc[0])
+        overlay = pd.concat([rate_a, rate_b], ignore_index=True)
+
+        if overlay.empty:
+            st.info("Not enough data to plot retention comparison.")
+        else:
+            fig = px.line(
+                overlay,
+                x="RegYear",
+                y="RetentionRate",
+                color="State",
+                markers=True,
+                title="Customer retention rate comparison by registration year",
+                labels={"RegYear": "Registration year", "RetentionRate": "Retention %"},
+            )
+            fig.update_layout(yaxis=dict(range=[0, max(100, overlay["RetentionRate"].max() * 1.1)]))
+            st.plotly_chart(fig, use_container_width=True)
+
+        c1, c2, c3 = st.columns(3)
+        rA_curr, _, _ = yoy_retention_metrics(rate_a)
+        rB_curr, _, _ = yoy_retention_metrics(rate_b)
+        with c1:
+            st.metric(df_a["State"].iloc[0], f"{rA_curr:.2f}%" if rA_curr is not None else "-")
+        with c2:
+            st.metric(df_b["State"].iloc[0], f"{rB_curr:.2f}%" if rB_curr is not None else "-")
+        with c3:
+            if rA_curr is not None and rB_curr is not None:
+                st.metric("A - B (pp)", f"{(rA_curr - rB_curr):+.2f} pp")
+            else:
+                st.metric("A - B (pp)", "-")
+
+    with tab_a:
+        draw_dashboard(df_a, f"{df_a['State'].iloc[0]} ({sheet_a})")
+
+    with tab_b:
+        draw_dashboard(df_b, f"{df_b['State'].iloc[0]} ({sheet_b})")
 
 
 if __name__ == "__main__":
